@@ -102,12 +102,15 @@ class ResponseCacheMiddleware(BaseHTTPMiddleware):
 
     多 worker 下用 Redis 共享，键里带 Authorization 哈希与全局版本号：
     - 任一写请求使版本号 +1，旧缓存整体失效（写后读一致）；
+    - 同一账号的订阅写接口也算写请求，避免 App 改完网页仍看到旧列表；
     - Redis 不可用时自动退化为进程内缓存，不影响可用性；
     - 响应头 X-Cache: HIT/MISS 便于验证。
+    无 Authorization 的请求不缓存，避免把不同账号的核对结果混在一起。
     """
 
     PREFIXES = (
-        "/api/v1/subscriptions", "/api/v1/reports", "/api/v1/sources",
+        "/api/v1/subscriptions", "/api/v1/internal/subscriptions",
+        "/api/v1/reports", "/api/v1/sources",
         "/api/v1/emails", "/api/v1/profile", "/api/v1/announcements",
         "/api/v1/prompts",
     )

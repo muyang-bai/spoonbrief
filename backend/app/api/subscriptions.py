@@ -46,6 +46,18 @@ async def list_subscriptions(user: User = Depends(get_current_user), db: Session
     return subs
 
 
+@router.get("/{sub_id}", response_model=SubscriptionOut)
+async def get_subscription(sub_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """读取当前登录账号自己的一条订阅。网页控制台与 App 使用同一张表。"""
+    sub = db.query(Subscription).filter(
+        Subscription.id == sub_id,
+        Subscription.user_id == user.id,
+    ).first()
+    if not sub:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "订阅不存在")
+    return sub
+
+
 @router.post("/", response_model=SubscriptionOut, status_code=201)
 async def create_subscription(
     req: SubscriptionCreate,
