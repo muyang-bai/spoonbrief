@@ -2,6 +2,10 @@
 
 - POST /api/v1/internal/profile/sync  {uid, profile, profile_version}
 - POST /api/v1/hooks/ailifeos        {event_id, type, uid, data...}
+
+订阅读写（/internal/subscriptions）必须再证明是网页上的同一个 hb_users 账号。
+证明是登录令牌，或与 /api/v1/auth/login 相同的账号和密码。
+AiLifeOS uid、external_id 不能单独授权，也不再据此创建第二个账号。
 """
 from __future__ import annotations
 
@@ -132,7 +136,7 @@ async def hooks(request: Request, db: Session = Depends(get_db), _: bool = Depen
     return {"ok": True, "accepted": kind}
 
 
-# ---------- 订阅（与网站新建订阅同表同字段） ----------
+# ---------- 订阅（与网站同一 hb_users、同一 subscriptions 表） ----------
 def _uid_user(db: Session, uid: str | None, email: str | None) -> int | None:
     if uid:
         row = db.execute(text("SELECT user_id FROM ailifeos_links WHERE ailifeos_uid=:uid LIMIT 1"), {"uid": uid}).first()
@@ -146,7 +150,8 @@ def _uid_user(db: Session, uid: str | None, email: str | None) -> int | None:
 
 
 def _mobile_owner(db, uid, external_id=None):
-    # Only a server-supplied AiLifeOS link, never an email supplied by the mobile client.
+    # Reports still resolve through the historical gateway link.
+    # Subscription routes do not use this; they require the website account itself.
     user_id = _uid_user(db, uid, None) if uid else None
     # external_id is asserted only by the HMAC-authenticated gateway from its own integration_links.
     # This supports established AiLifeOS links whose reverse profile-sync link has not been created.
@@ -165,23 +170,163 @@ def _mobile_owner(db, uid, external_id=None):
     return user
 
 
+def _proof_error(status_code: int, code: str, message: str):
+    raise HTTPException(status_code, detail={"code": code, "message": message})
+
+
+def _claim(request: Request, body: dict | None, key: str):
+    if isinstance(body, dict) and body.get(key) not in (None, ""):
+        return body.get(key)
+    value = request.query_params.get(key)
+    if value not in (None, ""):
+        return value
+    return None
+
+
+def _link_row(db: Session, sql: str, params: dict):
+    """Read ailifeos_links when it exists. A missing table does not authorize anyone."""
+    from sqlalchemy.exc import SQLAlchemyError
+    try:
+        return db.execute(text(sql), params).first()
+    except SQLAlchemyError:
+        db.rollback()
+        return None
+
+
+def _presented_password(request: Request, body: dict | None) -> tuple[str, str | None]:
+    """Account text plus password. Password None means the caller did not send one."""
+    account = ""
+    password = None
+    if isinstance(body, dict):
+        account = str(body.get("account") or body.get("email") or "").strip()
+        if "password" in body and body.get("password") is not None:
+            password = str(body.get("password"))
+    if not account:
+        account = (request.headers.get("x-account") or "").strip()
+    if password is None and "x-account-password" in request.headers:
+        password = str(request.headers.get("x-account-password") or "")
+    return account, password
+
+
+def _user_by_password(db: Session, account: str, password: str):
+    from app.models.user import User
+    from app.utils.security import verify_password
+    if not account or not password:
+        return None
+    user = db.query(User).filter((User.email == account) | (User.nickname == account)).first()
+    if user is None or not verify_password(password, user.password_hash):
+        return None
+    return user
+
+
+def _same_account(request: Request, db: Session, body: dict | None = None):
+    """Approve only the website hb_users identity.
+
+    Bearer token from /api/v1/auth/login, or account + password checked the same way.
+    uid and external_id never select the account. When they are sent, they must
+    agree with the verified user; this route does not insert a link row.
+    A token and a password sent together must resolve to the same user.
+    """
+    from app.models.user import User
+    from app.utils.security import decode_access_token
+
+    account, password = _presented_password(request, body)
+    auth = request.headers.get("authorization") or ""
+    user = None
+    if auth.lower().startswith("bearer "):
+        payload = decode_access_token(auth[7:].strip())
+        if not payload or payload.get("sub") is None:
+            _proof_error(401, "INVALID_TOKEN", "登录已失效，请重新登录")
+        try:
+            user_id = int(payload.get("sub"))
+        except (TypeError, ValueError):
+            _proof_error(401, "INVALID_TOKEN", "登录已失效，请重新登录")
+        user = db.get(User, user_id)
+        if user is None:
+            _proof_error(401, "INVALID_TOKEN", "登录已失效，请重新登录")
+        if account or password is not None:
+            other = _user_by_password(db, account, password or "")
+            if other is None or other.id != user.id:
+                _proof_error(409, "ACCOUNT_MISMATCH", "登录凭证与账号密码不是同一个账号")
+    else:
+        if not account or password is None or password == "":
+            _proof_error(401, "ACCOUNT_PROOF_REQUIRED", "请先登录网页所用的同一个账号")
+        user = _user_by_password(db, account, password)
+        if user is None:
+            _proof_error(401, "INVALID_CREDENTIALS", "账号或密码错误")
+    if user is None:
+        _proof_error(401, "ACCOUNT_PROOF_REQUIRED", "请先登录网页所用的同一个账号")
+    if not user.is_active:
+        _proof_error(403, "ACCOUNT_DISABLED", "账号已被禁用")
+
+    external_id = _claim(request, body, "external_id")
+    if external_id is not None:
+        if not str(external_id).isdigit() or int(external_id) != user.id:
+            _proof_error(409, "ACCOUNT_MISMATCH", "验证的账号与声明的账号不是同一个")
+    uid = _claim(request, body, "uid")
+    if uid is not None:
+        linked = _link_row(
+            db,
+            "SELECT user_id FROM ailifeos_links WHERE ailifeos_uid=:uid LIMIT 1",
+            {"uid": str(uid)},
+        )
+        if linked is not None and int(linked[0]) != user.id:
+            _proof_error(409, "ACCOUNT_MISMATCH", "验证的账号与声明的账号不是同一个")
+        own = _link_row(
+            db,
+            "SELECT ailifeos_uid FROM ailifeos_links WHERE user_id=:id",
+            {"id": user.id},
+        )
+        if own is not None and own[0] and str(own[0]) != str(uid):
+            _proof_error(409, "ACCOUNT_MISMATCH", "验证的账号与声明的账号不是同一个")
+    return user
+
+
+def _account_view(db: Session, user) -> dict:
+    from app.services.recipients import delivery_emails
+    return {
+        "id": user.id,
+        "email": user.email,
+        "nickname": user.nickname,
+        "delivery_emails": delivery_emails(db, user),
+    }
+
+
 def _mobile_sub(row):
     from app.schemas.subscription import SubscriptionOut
     return SubscriptionOut.model_validate(row).model_dump(mode="json")
 
 
+async def _json_object(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "请求体需要是 JSON 对象")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "请求体需要是 JSON 对象")
+    return body
+
+
 @router.get("/internal/subscriptions")
 async def list_subscriptions(request: Request, db: Session = Depends(get_db), _: bool = Depends(verify_integration)):
+    """列出这个网页账号自己的订阅。查询串里的密码不会被接受。"""
     from app.models.subscription import Subscription
     from app.models.prompt_template import PromptTemplate
     from app.services.prompt_engine import template_accessible
-    user = _mobile_owner(db, request.query_params.get("uid"), request.query_params.get("external_id"))
+    user = _same_account(request, db, None)
     rows = db.query(Subscription).filter(Subscription.user_id == user.id).order_by(Subscription.id.desc()).all()
     templates = [{"id": t.id, "name": t.name} for t in db.query(PromptTemplate).all() if template_accessible(t, user.id)]
-    return {"ok": True, "data": {"items": [_mobile_sub(r) for r in rows], "templates": templates}}
+    return {"ok": True, "data": {"items": [_mobile_sub(r) for r in rows], "templates": templates, "account": _account_view(db, user)}}
 
 
-MOBILE_FIELDS = {"name", "keywords", "time_window", "cron_expr", "timezone", "ai_analysis", "prompt_template_id", "is_active"}
+@router.get("/internal/subscriptions/{sub_id}")
+async def read_subscription(sub_id: int, request: Request, db: Session = Depends(get_db), _: bool = Depends(verify_integration)):
+    from app.models.subscription import Subscription
+    user = _same_account(request, db, None)
+    row = db.query(Subscription).filter(Subscription.id == sub_id, Subscription.user_id == user.id).first()
+    if row is None:
+        raise HTTPException(404, "订阅不存在")
+    return {"ok": True, "data": {"item": _mobile_sub(row), "account": _account_view(db, user)}}
 
 
 async def _mobile_save(request, db, creating):
@@ -189,9 +334,10 @@ async def _mobile_save(request, db, creating):
     from app.schemas.subscription import SubscriptionCreate, SubscriptionUpdate
     from app.api import subscriptions as web
     from pydantic import ValidationError
-    body = await request.json()
-    user = _mobile_owner(db, body.get("uid"), body.get("external_id"))
-    patch = {k: v for k, v in body.items() if k in MOBILE_FIELDS}
+    body = await _json_object(request)
+    user = _same_account(request, db, body)
+    fields = SubscriptionCreate.model_fields if creating else SubscriptionUpdate.model_fields
+    patch = {k: v for k, v in body.items() if k in fields}
     try:
         if creating:
             patch.pop("is_active", None)
@@ -215,16 +361,18 @@ async def _mobile_save(request, db, creating):
     except ValidationError:
         db.rollback()
         raise HTTPException(400, "订阅字段无效，请检查名称、时间窗和发送时间")
-    return {"ok": True, "data": {"item": _mobile_sub(row)}}
+    return {"ok": True, "data": {"item": _mobile_sub(row), "account": _account_view(db, user)}}
 
 
 @router.post("/internal/subscriptions")
 async def create_subscription(request: Request, db: Session = Depends(get_db), _: bool = Depends(verify_integration)):
+    """新建订阅。字段与网页新建订阅相同，写入当前验证通过的账号。"""
     return await _mobile_save(request, db, True)
 
 
 @router.put("/internal/subscriptions")
 async def update_subscription(request: Request, db: Session = Depends(get_db), _: bool = Depends(verify_integration)):
+    """更新订阅。可带 expected，网页上对应字段已变化时整次不保存。"""
     return await _mobile_save(request, db, False)
 
 
@@ -298,4 +446,14 @@ async def verify_account(request: Request, db: Session = Depends(get_db), _: boo
         return {"ok": False, "error": {"code": "ACCOUNT_DISABLED", "message": "账号已停用。"}}
     user.last_login_at = __import__("datetime").datetime.utcnow()
     db.commit()
-    return {"ok": True, "data": {"id": user.id, "email": user.email, "nickname": user.nickname, "role": getattr(user.role, "value", user.role)}}
+    from app.utils.security import create_access_token
+    role = getattr(user.role, "value", user.role)
+    token = create_access_token({"sub": str(user.id), "role": role})
+    return {"ok": True, "data": {
+        "id": user.id,
+        "email": user.email,
+        "nickname": user.nickname,
+        "role": role,
+        "access_token": token,
+        "token_type": "bearer",
+    }}
